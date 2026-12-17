@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import contextvars
 from collections.abc import AsyncGenerator, Awaitable, Callable, Generator
 from contextlib import asynccontextmanager, contextmanager
 from dataclasses import dataclass, field
@@ -160,12 +161,17 @@ class SearchRegistry:
         """Run background searches for this context's lifetime; exiting stops active ones."""
         if self._start is not None:
             raise RuntimeError('`SearchRegistry` is already opened.')
+        session_context = contextvars.copy_context()
 
         def _start_task(search_id: str, run: Callable[[], Awaitable[None]]) -> None:
             async def _runner() -> None:
                 await run()
 
-            task = asyncio.create_task(_runner(), name=f'state-search-{search_id}')
+            task = asyncio.create_task(
+                _runner(),
+                name=f'state-search-{search_id}',
+                context=session_context.copy(),
+            )
             self._tasks[search_id] = task
             task.add_done_callback(lambda _t: self._tasks.pop(search_id, None))
 

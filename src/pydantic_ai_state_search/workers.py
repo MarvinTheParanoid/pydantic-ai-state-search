@@ -215,6 +215,7 @@ def _build_reason_caps(
 
 async def _run_with_conclude_fallback[OutputT: (BootstrapResult, ExploreResult)](
     *,
+    name: str,
     model: Model | KnownModelName | str,
     conclude_model: Model | KnownModelName | str | None = None,
     output_type: type[OutputT],
@@ -230,6 +231,7 @@ async def _run_with_conclude_fallback[OutputT: (BootstrapResult, ExploreResult)]
 ) -> OutputT:
     agent: Agent[None, OutputT] = Agent(
         model=model,
+        name=name,
         output_type=output_type,
         instructions=instructions,
         capabilities=list(capabilities),
@@ -289,6 +291,7 @@ async def _run_conclude_recovery[OutputT: (BootstrapResult, ExploreResult)](
     sanitized = sanitize_message_history(captured_messages)
     recovery_agent: Agent[None, OutputT] = Agent(
         model=model,
+        name='state_search_conclude',
         output_type=output_type,
         instructions=_CONCLUDE_PROMPT,
         toolsets=[],
@@ -337,6 +340,7 @@ async def run_bootstrap(
     prompt = '\n\n'.join(prompt_parts)
 
     return await _run_with_conclude_fallback(
+        name='state_search_bootstrap',
         model=config.worker_model,
         conclude_model=config.conclude_model,
         output_type=BootstrapResult,
@@ -365,6 +369,7 @@ async def run_reason(
     )
     agent: Agent[None, ReasonDecision] = Agent(
         model=config.reason_model,
+        name='state_search_reason',
         output_type=ReasonDecision,
         instructions=_REASON_INSTRUCTIONS,
         toolsets=[],
@@ -393,6 +398,7 @@ async def run_explore(
         f'Blackboard Context:\n{snapshot_markdown}'
     )
     return await _run_with_conclude_fallback(
+        name=f'state_search_explore_{intent.id}',
         model=config.worker_model,
         conclude_model=config.conclude_model,
         output_type=ExploreResult,
