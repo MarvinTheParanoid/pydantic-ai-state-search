@@ -110,6 +110,7 @@ def test_native_pax_plugin_class_is_valid_pax_plugin() -> None:
     from pydantic_ai_pax.plugins import Plugin
 
     from pydantic_ai_state_search.pax_plugin import (
+        _SETTINGS_ROWS,
         StateSpaceSearchPlugin,
         StateSpaceSearchSettings,
     )
@@ -118,3 +119,8 @@ def test_native_pax_plugin_class_is_valid_pax_plugin() -> None:
     settings = StateSpaceSearchSettings(max_concurrency=4, skip_bootstrap=True)
     assert settings.max_concurrency == 4
     assert settings.skip_bootstrap is True
+    row_keys = {row.key for row in _SETTINGS_ROWS}
+    assert {'reason_model', 'worker_model', 'conclude_model', 'max_concurrency', 'max_steps'} <= (
+        row_keys
+    )
+    assert row_keys == set(StateSpaceSearchSettings.model_fields)

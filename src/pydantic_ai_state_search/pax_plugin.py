@@ -16,8 +16,9 @@ from typing import Any
 
 import anyio
 from pydantic import BaseModel, ConfigDict, Field
-from pydantic_ai.capabilities import AgentCapability
+from pydantic_ai.capabilities import AbstractCapability, AgentCapability
 from pydantic_ai.messages import ModelResponse
+from pydantic_ai.models import Model
 from pydantic_ai.tools import RunContext
 
 from pydantic_ai_state_search.capability import StateSpaceSearch
@@ -224,10 +225,88 @@ try:
         SessionEnd,
         SessionStart,
     )
+    from pydantic_ai_pax.plugins.menus import FieldRow, ModelFieldSource, SettingsMenu
+    from pydantic_ai_pax.ui.menus.field_menu import shown
     from pydantic_ai_pax.ui.rendering.status import StatusSegment
 except ImportError:  # pragma: no cover - optional [pax] extra not installed
     pass
 else:
+    _SETTINGS_ROWS: tuple[FieldRow, ...] = (
+        FieldRow(
+            key='reason_model',
+            label='Reason model',
+            description=StateSpaceSearchSettings.model_fields['reason_model'].description or '',
+            default=shown(None),
+        ),
+        FieldRow(
+            key='worker_model',
+            label='Worker model (Bootstrap/Explore)',
+            description=StateSpaceSearchSettings.model_fields['worker_model'].description or '',
+            default=shown(None),
+        ),
+        FieldRow(
+            key='conclude_model',
+            label='Conclude fallback model',
+            description=StateSpaceSearchSettings.model_fields['conclude_model'].description or '',
+            default=shown(None),
+        ),
+        FieldRow(
+            key='max_concurrency',
+            label='Max concurrency',
+            description=StateSpaceSearchSettings.model_fields['max_concurrency'].description or '',
+            default='3',
+        ),
+        FieldRow(
+            key='max_steps',
+            label='Max steps',
+            description=StateSpaceSearchSettings.model_fields['max_steps'].description or '',
+            default='30',
+        ),
+        FieldRow(
+            key='max_intents_per_reason',
+            label='Max intents per Reason',
+            description=(
+                StateSpaceSearchSettings.model_fields['max_intents_per_reason'].description or ''
+            ),
+            default='2',
+        ),
+        FieldRow(
+            key='explore_timeout_s',
+            label='Explore timeout (s)',
+            description=StateSpaceSearchSettings.model_fields['explore_timeout_s'].description
+            or '',
+            default='300.0',
+        ),
+        FieldRow(
+            key='conclude_timeout_s',
+            label='Conclude timeout (s)',
+            description=StateSpaceSearchSettings.model_fields['conclude_timeout_s'].description
+            or '',
+            default='60.0',
+        ),
+        FieldRow(
+            key='worker_request_limit',
+            label='Worker request limit',
+            description=(
+                StateSpaceSearchSettings.model_fields['worker_request_limit'].description or ''
+            ),
+            default='25',
+        ),
+        FieldRow(
+            key='skip_bootstrap',
+            label='Skip Bootstrap',
+            description=StateSpaceSearchSettings.model_fields['skip_bootstrap'].description or '',
+            default='false',
+            choices=('false', 'true'),
+            allow_custom=False,
+        ),
+        FieldRow(
+            key='db_path',
+            label='SQLite DB path',
+            description=StateSpaceSearchSettings.model_fields['db_path'].description or '',
+            default=shown(None),
+        ),
+    )
 
     class StateSpaceSearchPlugin(Plugin[StateSpaceSearchSettings, DepsT]):
         """Native Pax plugin providing `StateSpaceSearch`, `/graph`, `/hint`, and `/search-stop`."""
@@ -248,8 +327,19 @@ else:
             self._stop: anyio.Event | None = None
             self._runner: asyncio.Task[None] | None = None
 
+        def settings_menu(self) -> SettingsMenu:
+            """Interactive settings menu for `/plugins configure state_space_search`."""
+            return SettingsMenu(
+                source=ModelFieldSource(
+                    self.host,
+                    StateSpaceSearchSettings,
+                    title='State Space Search settings',
+                    rows=_SETTINGS_ROWS,
+                )
+            )
+
         def get_capabilities(self) -> Sequence[AgentCapability[DepsT]]:
-            return (self._for_run,)
+            return (_RunStateSpaceSearch[DepsT](self),)
 
         def get_commands(self) -> Sequence[Command]:
             return (
@@ -346,12 +436,21 @@ else:
                 search_id, conversation_id=self.host.conversation.conversation_id
             )
 
-        def _for_run(self, ctx: RunContext[DepsT]) -> StateSpaceSearch | None:
+        async def _resolve_optional_model(self, name: str | None) -> Model | str | None:
+            if name is None:
+                return None
+            return await self.host.resolve_model(name)
+
+        async def build_capability(self, ctx: RunContext[DepsT]) -> StateSpaceSearch | None:
             if not self.registry.is_open:
                 return None
             conversation_id = self.host.conversation.conversation_id
             if ctx.conversation_id != conversation_id:
                 return None
+
+            reason_model = await self._resolve_optional_model(self.settings.reason_model)
+            worker_model = await self._resolve_optional_model(self.settings.worker_model)
+            conclude_model = await self._resolve_optional_model(self.settings.conclude_model)
 
             async def _record_usage(phase: str, response: ModelResponse) -> None:
                 await self.host.conversation.record_usage(
@@ -366,9 +465,9 @@ else:
                 projector=self.controller.projector,
                 conversation_id=conversation_id,
                 keep_run_alive=False,
-                reason_model=self.settings.reason_model,
-                worker_model=self.settings.worker_model,
-                conclude_model=self.settings.conclude_model,
+                reason_model=reason_model,
+                worker_model=worker_model,
+                conclude_model=conclude_model,
                 max_concurrency=self.settings.max_concurrency,
                 max_steps=self.settings.max_steps,
                 max_intents_per_reason=self.settings.max_intents_per_reason,
@@ -378,3 +477,15 @@ else:
                 skip_bootstrap=self.settings.skip_bootstrap,
                 on_worker_response=_record_usage,
             )
+
+    @dataclass
+    class _RunStateSpaceSearch(AbstractCapability[DepsT]):
+        """Per-run bridge that resolves Pax models and binds `StateSpaceSearch`."""
+
+        plugin: StateSpaceSearchPlugin[DepsT]
+
+        async def for_run(self, ctx: RunContext[DepsT]) -> AbstractCapability[DepsT]:
+            cap = await self.plugin.build_capability(ctx)
+            if cap is None:
+                return self
+            return await cap.for_run(ctx)
