@@ -12,7 +12,13 @@ from functools import partial
 from pydantic_ai._enqueue import PendingMessagePriority
 
 from pydantic_ai_state_search.dispatcher import SearchDispatcher
-from pydantic_ai_state_search.models import BlackboardSnapshot
+from pydantic_ai_state_search.models import (
+    BlackboardSnapshot,
+    Hint,
+    SearchProgress,
+    format_elapsed,
+    format_tokens,
+)
 from pydantic_ai_state_search.parts import SearchMilestonePart
 
 _EnqueuePart = Callable[[SearchMilestonePart, PendingMessagePriority], str | None]
@@ -140,6 +146,7 @@ class SearchRegistry:
         self._tasks: dict[str, asyncio.Task[None]] = {}
         self._active: dict[str, _ActiveSearch] = {}
         self._latest_snapshots: dict[str, BlackboardSnapshot] = {}
+        self._progress: dict[str, SearchProgress] = {}
         self._state = _RunState()
 
     @property
@@ -193,6 +200,7 @@ class SearchRegistry:
         info = ActiveSearchInfo(search_id=search_id, goal=goal, conversation_id=conversation_id)
         active = _ActiveSearch(info=info, dispatcher=dispatcher)
         self._active[search_id] = active
+        self._progress[search_id] = dispatcher.progress
 
         # Wire registry callbacks onto dispatcher
         orig_milestone = dispatcher._on_milestone
@@ -267,6 +275,17 @@ class SearchRegistry:
             return list(self._latest_snapshots.keys())[-1]
         return None
 
+    def get_progress(self, search_id: str) -> SearchProgress | None:
+        """Return live (or final) SearchProgress telemetry for `search_id`, if known."""
+        return self._progress.get(search_id)
+
+    def broadcast_hint(self, search_id: str, hint: Hint) -> int:
+        """Broadcast a newly committed hint with priority='asap' to active workers."""
+        active = self._active.get(search_id)
+        if active is None:
+            return 0
+        return active.dispatcher.broadcast_hint(hint)
+
     def get_status_summary(self, *, conversation_id: str | None = None) -> str:
         """Return a compact status-bar indicator without hitting the LLM."""
         active_list = self.list_active(
@@ -278,16 +297,22 @@ class SearchRegistry:
         segments: list[str] = []
         for info in active_list:
             snap = self._latest_snapshots.get(info.search_id)
+            progress = self._progress.get(info.search_id)
             if snap is None:
                 segments.append(f'Search {info.search_id}: starting')
                 continue
             fact_count = len(snap.facts)
             active_intents = sum(1 for i in snap.intents if i.status in ('open', 'claimed'))
             dropped = sum(1 for i in snap.intents if i.status == 'dropped')
-            segments.append(
+            seg = (
                 f'Search {info.search_id}: '
                 f'{fact_count}F / {active_intents} active / {dropped} dropped'
             )
+            if progress is not None:
+                seg += f' · {format_elapsed(progress.elapsed_seconds())}'
+                if progress.total_tokens > 0:
+                    seg += f' · {format_tokens(progress.total_tokens)}'
+            segments.append(seg)
         return ' | '.join(segments)
 
     def _deliver(self, conversation_id: str | None, part: SearchMilestonePart) -> None:

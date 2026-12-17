@@ -7,7 +7,12 @@ from pathlib import Path
 
 from pydantic_ai.workspaces import Workspace
 
-from pydantic_ai_state_search.models import BlackboardSnapshot
+from pydantic_ai_state_search.models import (
+    BlackboardSnapshot,
+    SearchProgress,
+    format_elapsed,
+    format_tokens,
+)
 
 
 def render_inline_snapshot(
@@ -15,13 +20,23 @@ def render_inline_snapshot(
     *,
     include_dropped: bool = True,
     include_evidence: bool = True,
+    progress: SearchProgress | None = None,
 ) -> str:
     """Render a BlackboardSnapshot as concise Markdown."""
     meta = snapshot.metadata
+    status_line = (
+        f'- **Status:** {meta.status} (step {meta.step_count}, revision {snapshot.revision}'
+    )
+    if progress is not None:
+        status_line += f', elapsed {format_elapsed(progress.elapsed_seconds())}'
+        if progress.total_tokens > 0:
+            status_line += f', {format_tokens(progress.total_tokens)}'
+    status_line += ')'
+
     lines: list[str] = [
         f'# Search `{meta.search_id}`',
         f'- **Goal:** {meta.goal}',
-        f'- **Status:** {meta.status} (step {meta.step_count}, revision {snapshot.revision})',
+        status_line,
     ]
     if meta.constraints:
         lines.append('- **Constraints:**')
@@ -62,8 +77,13 @@ def render_inline_snapshot(
         for intent in active_intents:
             sources = ', '.join(intent.source_fact_ids) if intent.source_fact_ids else 'origin'
             claimed = f', claimed_by={intent.claimed_by}' if intent.claimed_by else ''
+            worker_info = ''
+            if progress is not None and intent.status == 'claimed':
+                worker = progress.worker_for_intent(intent.id)
+                if worker is not None:
+                    worker_info = f' [{worker.format_compact()}]'
             lines.append(
-                f'- **{intent.id}** [{intent.status}, p={intent.priority}{claimed}] '
+                f'- **{intent.id}** [{intent.status}, p={intent.priority}{claimed}]{worker_info} '
                 f'(from {sources}): {intent.goal}'
             )
 
@@ -102,12 +122,14 @@ class SnapshotProjector:
         snapshot: BlackboardSnapshot,
         *,
         include_dropped: bool = False,
+        progress: SearchProgress | None = None,
     ) -> str:
         """Render a human/parent-agent inspection report."""
         return render_inline_snapshot(
             snapshot,
             include_dropped=include_dropped,
             include_evidence=True,
+            progress=progress,
         )
 
     async def project_for_explore(

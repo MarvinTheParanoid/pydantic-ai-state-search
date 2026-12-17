@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import time
+from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from typing import Literal
 
@@ -140,3 +142,78 @@ class ExploreResult(BaseModel):
 
     facts: list[FactInput] = Field(default_factory=list)
     summary: str = ''
+
+
+def format_elapsed(seconds: float) -> str:
+    """Format an elapsed duration concisely (e.g. '18s', '2m 15s')."""
+    secs = max(0, round(seconds))
+    if secs < 60:
+        return f'{secs}s'
+    minutes, rem = divmod(secs, 60)
+    if minutes < 60:
+        return f'{minutes}m {rem}s' if rem else f'{minutes}m'
+    hours, rem_min = divmod(minutes, 60)
+    return f'{hours}h {rem_min}m' if rem_min else f'{hours}h'
+
+
+def format_tokens(tokens: int) -> str:
+    """Format a token count concisely (e.g. '850 tok', '12.4k tok')."""
+    if tokens < 1_000:
+        return f'{tokens} tok'
+    if tokens < 1_000_000:
+        return f'{tokens / 1_000:.1f}k tok'
+    return f'{tokens / 1_000_000:.2f}M tok'
+
+
+@dataclass
+class WorkerProgress:
+    """Live in-memory telemetry for a currently running Bootstrap or Explore worker."""
+
+    worker_id: str
+    phase: Literal['bootstrap', 'explore']
+    intent_id: str | None = None
+    requests: int = 0
+    request_limit: int = 25
+    total_tokens: int = 0
+    started_at: float = field(default_factory=time.monotonic)
+
+    def elapsed_seconds(self, now: float | None = None) -> float:
+        current = time.monotonic() if now is None else now
+        return max(0.0, current - self.started_at)
+
+    def format_compact(self, now: float | None = None) -> str:
+        parts = [
+            f'req {self.requests}/{self.request_limit}',
+            format_elapsed(self.elapsed_seconds(now)),
+        ]
+        if self.total_tokens > 0:
+            parts.append(format_tokens(self.total_tokens))
+        return ' · '.join(parts)
+
+
+@dataclass
+class SearchProgress:
+    """Live in-memory progress summary for an active or completed search."""
+
+    started_at: float = field(default_factory=time.monotonic)
+    ended_at: float | None = None
+    completed_tokens: int = 0
+    active_workers: dict[str, WorkerProgress] = field(default_factory=dict)
+
+    @property
+    def total_tokens(self) -> int:
+        return self.completed_tokens + sum(w.total_tokens for w in self.active_workers.values())
+
+    def elapsed_seconds(self, now: float | None = None) -> float:
+        end = (
+            self.ended_at
+            if self.ended_at is not None
+            else (time.monotonic() if now is None else now)
+        )
+        return max(0.0, end - self.started_at)
+
+    def worker_for_intent(self, intent_id: str) -> WorkerProgress | None:
+        for worker in self.active_workers.values():
+            if worker.intent_id == intent_id:
+                return worker
+        return None

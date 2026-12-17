@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import inspect
+import time
 from collections.abc import AsyncGenerator, Callable
 from contextlib import AbstractAsyncContextManager, AbstractContextManager, asynccontextmanager
 from dataclasses import dataclass
@@ -18,15 +19,19 @@ from pydantic_ai_state_search.models import (
     BlackboardSnapshot,
     ExploreResult,
     FactInput,
+    Hint,
     Intent,
     IntentInput,
     ReasonDecision,
+    SearchProgress,
+    WorkerProgress,
 )
-from pydantic_ai_state_search.parts import MilestoneKind, SearchMilestonePart
+from pydantic_ai_state_search.parts import MilestoneKind, SearchHintPart, SearchMilestonePart
 from pydantic_ai_state_search.policy import DefaultFrontierPolicy, FrontierPolicy
 from pydantic_ai_state_search.snapshot import SnapshotProjector
 from pydantic_ai_state_search.stores.base import BlackboardStore, CommitPatch, commit_with_retry
 from pydantic_ai_state_search.workers import (
+    WorkerHandle,
     WorkerRuntimeConfig,
     run_bootstrap,
     run_explore,
@@ -141,10 +146,30 @@ class SearchDispatcher:
         self._on_snapshot = on_snapshot
         self.stop_event = asyncio.Event()
         self._worker_counter = 0
+        self.progress = SearchProgress()
+        self._active_handles: dict[str, WorkerHandle] = {}
 
     def request_stop(self) -> None:
         """Signal the dispatcher to stop cleanly at the next cancellation point."""
         self.stop_event.set()
+
+    def broadcast_hint(self, hint: Hint) -> int:
+        """Forward a newly committed Hint with priority='asap' to all running workers."""
+        part = SearchHintPart(
+            content=hint.text,
+            source=ModelSource('state_space_search'),
+            search_id=self.search_id,
+            hint_id=hint.id,
+            author=hint.author,
+        )
+        nudged = 0
+        for handle in list(self._active_handles.values()):
+            if handle.steer(part):
+                nudged += 1
+        return nudged
+
+    def _add_tokens(self, tokens: int) -> None:
+        self.progress.completed_tokens += tokens
 
     def _emit_snapshot(self, snapshot: BlackboardSnapshot) -> None:
         if self._on_snapshot is not None:
@@ -223,6 +248,7 @@ class SearchDispatcher:
                     decision = await run_reason(
                         snapshot_markdown=reason_md,
                         config=self.worker_config,
+                        on_tokens=self._add_tokens,
                     )
                     snapshot = await self._apply_reason_decision(decision)
                     self._emit_snapshot(snapshot)
@@ -314,6 +340,8 @@ class SearchDispatcher:
             await self._cancel_active_tasks(active_tasks)
             snapshot = await self._mark_terminal('failed', detail=str(exc))
             return snapshot
+        finally:
+            self.progress.ended_at = time.monotonic()
 
     async def _run_bootstrap_phase(self, snapshot: BlackboardSnapshot) -> BlackboardSnapshot:
         worker_id = self._next_worker_id('bootstrap')
@@ -321,15 +349,30 @@ class SearchDispatcher:
             snapshot,
             workspace=self.workspace if self.workspace_factory is None else None,
         )
-        async with _enter_worker_workspace(self.workspace_factory, worker_id) as extra_caps:
-            result = await run_bootstrap(
-                goal=snapshot.metadata.goal,
-                constraints=snapshot.metadata.constraints,
-                snapshot_markdown=snapshot_md,
-                config=self.worker_config,
-                workspace=self._shared_workspace_backend(),
-                extra_capabilities=extra_caps,
+        handle = WorkerHandle(
+            progress=WorkerProgress(
+                worker_id=worker_id,
+                phase='bootstrap',
+                request_limit=self.worker_config.worker_request_limit,
             )
+        )
+        self._active_handles[worker_id] = handle
+        self.progress.active_workers[worker_id] = handle.progress
+        try:
+            async with _enter_worker_workspace(self.workspace_factory, worker_id) as extra_caps:
+                result = await run_bootstrap(
+                    goal=snapshot.metadata.goal,
+                    constraints=snapshot.metadata.constraints,
+                    snapshot_markdown=snapshot_md,
+                    config=self.worker_config,
+                    workspace=self._shared_workspace_backend(),
+                    extra_capabilities=extra_caps,
+                    handle=handle,
+                )
+        finally:
+            self._active_handles.pop(worker_id, None)
+            self.progress.active_workers.pop(worker_id, None)
+            self.progress.completed_tokens += handle.progress.total_tokens
 
         facts = [
             FactInput(
@@ -447,14 +490,30 @@ class SearchDispatcher:
             snapshot,
             workspace=self.workspace if self.workspace_factory is None else None,
         )
-        async with _enter_worker_workspace(self.workspace_factory, worker_id) as extra_caps:
-            return await run_explore(
-                intent=intent,
-                snapshot_markdown=snapshot_md,
-                config=self.worker_config,
-                workspace=self._shared_workspace_backend(),
-                extra_capabilities=extra_caps,
+        handle = WorkerHandle(
+            progress=WorkerProgress(
+                worker_id=worker_id,
+                phase='explore',
+                intent_id=intent.id,
+                request_limit=self.worker_config.worker_request_limit,
             )
+        )
+        self._active_handles[worker_id] = handle
+        self.progress.active_workers[worker_id] = handle.progress
+        try:
+            async with _enter_worker_workspace(self.workspace_factory, worker_id) as extra_caps:
+                return await run_explore(
+                    intent=intent,
+                    snapshot_markdown=snapshot_md,
+                    config=self.worker_config,
+                    workspace=self._shared_workspace_backend(),
+                    extra_capabilities=extra_caps,
+                    handle=handle,
+                )
+        finally:
+            self._active_handles.pop(worker_id, None)
+            self.progress.active_workers.pop(worker_id, None)
+            self.progress.completed_tokens += handle.progress.total_tokens
 
     async def _finalize_explore_worker(
         self,

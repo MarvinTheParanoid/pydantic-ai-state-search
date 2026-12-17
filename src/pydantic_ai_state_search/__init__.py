@@ -21,8 +21,10 @@ from pydantic_ai_state_search.models import (
     IntentInput,
     ReasonDecision,
     SearchMetadata,
+    SearchProgress,
+    WorkerProgress,
 )
-from pydantic_ai_state_search.parts import SearchMilestonePart
+from pydantic_ai_state_search.parts import SearchHintPart, SearchMilestonePart
 from pydantic_ai_state_search.policy import DefaultFrontierPolicy, FrontierPolicy
 from pydantic_ai_state_search.registry import ActiveSearchInfo, SearchRegistry
 from pydantic_ai_state_search.snapshot import SnapshotProjector, render_inline_snapshot
@@ -57,14 +59,17 @@ __all__ = [
     'ReasonDecision',
     'SearchAlreadyExistsError',
     'SearchDispatcher',
+    'SearchHintPart',
     'SearchMetadata',
     'SearchMilestonePart',
     'SearchNotFoundError',
+    'SearchProgress',
     'SearchRegistry',
     'SnapshotProjector',
     'SqliteBlackboardStore',
     'StateSearchError',
     'StateSpaceSearch',
+    'WorkerProgress',
     'WorkerRuntimeConfig',
     'commit_with_retry',
     'default_worker_capabilities',

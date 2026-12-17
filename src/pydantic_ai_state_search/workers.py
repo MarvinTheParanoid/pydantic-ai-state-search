@@ -3,7 +3,8 @@
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Sequence
+import inspect
+from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -17,7 +18,8 @@ from pydantic_ai.messages import (
     ToolCallPart,
     ToolReturnPart,
 )
-from pydantic_ai.models import KnownModelName, Model
+from pydantic_ai.models import KnownModelName, Model, ModelRequestContext
+from pydantic_ai.tools import RunContext
 from pydantic_ai.usage import UsageLimits
 from pydantic_ai.workspaces import WorkspaceBackend, WorkspaceRef
 from pydantic_ai_harness.file_system import FileSystem
@@ -29,7 +31,9 @@ from pydantic_ai_state_search.models import (
     ExploreResult,
     Intent,
     ReasonDecision,
+    WorkerProgress,
 )
+from pydantic_ai_state_search.parts import SearchHintPart
 
 _BOOTSTRAP_INSTRUCTIONS = """\
 You are a focused investigative worker running the Bootstrap phase of a state-space search.
@@ -119,6 +123,44 @@ def sanitize_message_history(messages: Sequence[ModelMessage]) -> list[ModelMess
     return sanitized
 
 
+ResponseCallback = Callable[[str, ModelResponse], Awaitable[None] | None]
+
+
+@dataclass
+class WorkerHandle:
+    """Live telemetry and mid-run ASAP steering handle for an active worker."""
+
+    progress: WorkerProgress
+    _enqueue: Callable[[SearchHintPart], str | None] | None = field(default=None, repr=False)
+
+    def steer(self, part: SearchHintPart) -> bool:
+        """Enqueue a steering hint with priority='asap' into this running worker."""
+        if self._enqueue is None:
+            return False
+        return self._enqueue(part) is not None
+
+
+@dataclass
+class _RecordWorkerResponse(AbstractCapability[Any]):
+    """Internal capability that forwards each worker ModelResponse for usage/cost tracking."""
+
+    phase: str
+    callback: ResponseCallback
+
+    async def after_model_request(
+        self,
+        ctx: RunContext[Any],
+        *,
+        request_context: ModelRequestContext,
+        response: ModelResponse,
+    ) -> ModelResponse:
+        del ctx, request_context
+        res = self.callback(self.phase, response)
+        if inspect.isawaitable(res):
+            await res
+        return response
+
+
 @dataclass(frozen=True)
 class WorkerRuntimeConfig:
     """Execution settings shared across Bootstrap, Reason, and Explore workers."""
@@ -133,10 +175,12 @@ class WorkerRuntimeConfig:
     conclude_timeout_s: float = 60.0
     worker_request_limit: int = 25
     max_intents_per_reason: int = 2
+    on_worker_response: ResponseCallback | None = None
 
 
 def _build_worker_caps(
     config: WorkerRuntimeConfig,
+    phase: str,
     extra_capabilities: Sequence[AbstractCapability[Any]] = (),
 ) -> list[AbstractCapability[Any]]:
     base = (
@@ -148,13 +192,20 @@ def _build_worker_caps(
     if config.spend_limits is not None:
         caps.append(config.spend_limits)
     caps.extend(config.guardrails)
+    if config.on_worker_response is not None:
+        caps.append(_RecordWorkerResponse(phase=phase, callback=config.on_worker_response))
     return caps
 
 
-def _build_reason_caps(config: WorkerRuntimeConfig) -> list[AbstractCapability[Any]]:
+def _build_reason_caps(
+    config: WorkerRuntimeConfig,
+    phase: str = 'reason',
+) -> list[AbstractCapability[Any]]:
     caps: list[AbstractCapability[Any]] = [Caching()]
     if config.spend_limits is not None:
         caps.append(config.spend_limits)
+    if config.on_worker_response is not None:
+        caps.append(_RecordWorkerResponse(phase=phase, callback=config.on_worker_response))
     return caps
 
 
@@ -171,6 +222,7 @@ async def _run_with_conclude_fallback[OutputT: (BootstrapResult, ExploreResult)]
     conclude_timeout_s: float,
     request_limit: int,
     workspace: WorkspaceBackend | WorkspaceRef | None = None,
+    handle: WorkerHandle | None = None,
 ) -> OutputT:
     agent: Agent[None, OutputT] = Agent(
         model=model,
@@ -186,8 +238,21 @@ async def _run_with_conclude_fallback[OutputT: (BootstrapResult, ExploreResult)]
                 usage_limits=UsageLimits(request_limit=request_limit),
                 workspace=workspace,
             ) as run:
-                async for _node in run:
-                    captured_messages = list(run.all_messages())
+                if handle is not None:
+                    handle._enqueue = lambda part: run.enqueue(part, priority='asap')
+                try:
+                    async for _node in run:
+                        captured_messages = list(run.all_messages())
+                        if handle is not None:
+                            usage = run.usage
+                            handle.progress.requests = usage.requests
+                            handle.progress.total_tokens = usage.total_tokens
+                finally:
+                    if handle is not None:
+                        handle._enqueue = None
+                        usage = run.usage
+                        handle.progress.requests = usage.requests
+                        handle.progress.total_tokens = usage.total_tokens
                 assert run.result is not None
                 return run.result.output
     except TimeoutError, UsageLimitExceeded:
@@ -197,6 +262,7 @@ async def _run_with_conclude_fallback[OutputT: (BootstrapResult, ExploreResult)]
             captured_messages=captured_messages,
             conclude_capabilities=conclude_capabilities,
             conclude_timeout_s=conclude_timeout_s,
+            handle=handle,
         )
 
 
@@ -207,6 +273,7 @@ async def _run_conclude_recovery[OutputT: (BootstrapResult, ExploreResult)](
     captured_messages: Sequence[ModelMessage],
     conclude_capabilities: Sequence[AbstractCapability[Any]],
     conclude_timeout_s: float,
+    handle: WorkerHandle | None = None,
 ) -> OutputT:
     sanitized = sanitize_message_history(captured_messages)
     recovery_agent: Agent[None, OutputT] = Agent(
@@ -223,6 +290,8 @@ async def _run_conclude_recovery[OutputT: (BootstrapResult, ExploreResult)](
                 message_history=sanitized or None,
                 usage_limits=UsageLimits(request_limit=3),
             )
+            if handle is not None:
+                handle.progress.total_tokens += result.usage.total_tokens
             return result.output
     except TimeoutError, UsageLimitExceeded:
         return output_type()
@@ -236,6 +305,7 @@ async def run_bootstrap(
     config: WorkerRuntimeConfig,
     workspace: WorkspaceBackend | WorkspaceRef | None = None,
     extra_capabilities: Sequence[AbstractCapability[Any]] = (),
+    handle: WorkerHandle | None = None,
 ) -> BootstrapResult:
     """Run Phase 1 Bootstrap worker to attempt direct solve or seed initial facts."""
     prompt_parts = [f'Goal: {goal}']
@@ -250,12 +320,13 @@ async def run_bootstrap(
         output_type=BootstrapResult,
         instructions=_BOOTSTRAP_INSTRUCTIONS,
         prompt=prompt,
-        capabilities=_build_worker_caps(config, extra_capabilities),
-        conclude_capabilities=_build_reason_caps(config),
+        capabilities=_build_worker_caps(config, 'bootstrap', extra_capabilities),
+        conclude_capabilities=_build_reason_caps(config, 'conclude'),
         timeout_s=config.explore_timeout_s,
         conclude_timeout_s=config.conclude_timeout_s,
         request_limit=config.worker_request_limit,
         workspace=workspace,
+        handle=handle,
     )
 
 
@@ -263,6 +334,7 @@ async def run_reason(
     *,
     snapshot_markdown: str,
     config: WorkerRuntimeConfig,
+    on_tokens: Callable[[int], None] | None = None,
 ) -> ReasonDecision:
     """Run Phase 2 pure tool-free Reason synthesizer over the blackboard DAG."""
     prompt = (
@@ -274,10 +346,12 @@ async def run_reason(
         output_type=ReasonDecision,
         instructions=_REASON_INSTRUCTIONS,
         toolsets=[],
-        capabilities=_build_reason_caps(config),
+        capabilities=_build_reason_caps(config, 'reason'),
     )
     async with asyncio.timeout(config.conclude_timeout_s):
         result = await agent.run(prompt, usage_limits=UsageLimits(request_limit=5))
+        if on_tokens is not None:
+            on_tokens(result.usage.total_tokens)
         return result.output
 
 
@@ -288,6 +362,7 @@ async def run_explore(
     config: WorkerRuntimeConfig,
     workspace: WorkspaceBackend | WorkspaceRef | None = None,
     extra_capabilities: Sequence[AbstractCapability[Any]] = (),
+    handle: WorkerHandle | None = None,
 ) -> ExploreResult:
     """Run a Phase 3 stateless Explore worker for a single claimed Intent."""
     prompt = (
@@ -301,10 +376,11 @@ async def run_explore(
         output_type=ExploreResult,
         instructions=_EXPLORE_INSTRUCTIONS,
         prompt=prompt,
-        capabilities=_build_worker_caps(config, extra_capabilities),
-        conclude_capabilities=_build_reason_caps(config),
+        capabilities=_build_worker_caps(config, 'explore', extra_capabilities),
+        conclude_capabilities=_build_reason_caps(config, 'conclude'),
         timeout_s=config.explore_timeout_s,
         conclude_timeout_s=config.conclude_timeout_s,
         request_limit=config.worker_request_limit,
         workspace=workspace,
+        handle=handle,
     )

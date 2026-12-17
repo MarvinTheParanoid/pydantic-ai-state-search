@@ -156,3 +156,28 @@ async def test_explore_timeout_triggers_conclude_fallback() -> None:
     assert calls == 2
     assert len(result.facts) == 1
     assert result.facts[0].statement == 'Recovered partial finding before timeout'
+
+
+async def test_on_worker_response_callback_records_phases() -> None:
+    recorded: list[tuple[str, ModelResponse]] = []
+
+    async def on_response(phase: str, response: ModelResponse) -> None:
+        recorded.append((phase, response))
+
+    def reason_fn(_msgs: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        return _output_tool_response(info, ReasonDecision(outcome='unsolvable').model_dump())
+
+    def explore_fn(_msgs: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        return _output_tool_response(info, ExploreResult().model_dump())
+
+    cfg = WorkerRuntimeConfig(
+        worker_model=FunctionModel(explore_fn),
+        reason_model=FunctionModel(reason_fn),
+        worker_capabilities=(),
+        on_worker_response=on_response,
+    )
+    await run_reason(snapshot_markdown='# Snapshot', config=cfg)
+    await run_explore(
+        intent=Intent(id='I1', goal='Check'), snapshot_markdown='# Snapshot', config=cfg
+    )
+    assert [phase for phase, _ in recorded] == ['reason', 'explore']

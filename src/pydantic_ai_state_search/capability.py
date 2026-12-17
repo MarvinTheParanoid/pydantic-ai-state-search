@@ -42,7 +42,7 @@ from pydantic_ai_state_search.registry import (
 from pydantic_ai_state_search.snapshot import SnapshotProjector
 from pydantic_ai_state_search.stores.base import BlackboardStore, CommitPatch, commit_with_retry
 from pydantic_ai_state_search.stores.memory import InMemoryBlackboardStore
-from pydantic_ai_state_search.workers import WorkerRuntimeConfig
+from pydantic_ai_state_search.workers import ResponseCallback, WorkerRuntimeConfig
 
 if TYPE_CHECKING:
     from pydantic_ai import AgentRunResult
@@ -92,6 +92,7 @@ class StateSpaceSearch(AbstractCapability[Any]):
     conclude_timeout_s: float = 60.0
     worker_request_limit: int = 25
     skip_bootstrap: bool = False
+    on_worker_response: ResponseCallback | None = None
     id: str | None = 'state_space_search'
 
     _binding: SearchRunBinding | None = field(default=None, init=False, repr=False, compare=False)
@@ -300,6 +301,7 @@ class _StateSpaceSearchToolset(FunctionToolset[Any]):
             conclude_timeout_s=cap.conclude_timeout_s,
             worker_request_limit=cap.worker_request_limit,
             max_intents_per_reason=cap.max_intents_per_reason,
+            on_worker_response=cap.on_worker_response,
         )
         dispatcher_cfg = DispatcherConfig(
             max_concurrency=cap.max_concurrency,
@@ -338,8 +340,11 @@ class _StateSpaceSearchToolset(FunctionToolset[Any]):
             snapshot = await self.capability.store.get_snapshot(search_id)
         except SearchNotFoundError as exc:
             raise ModelRetry(str(exc)) from exc
+        registry = self._get_registry()
         return self.capability.projector.render_inspect_report(
-            snapshot, include_dropped=include_dropped
+            snapshot,
+            include_dropped=include_dropped,
+            progress=registry.get_progress(search_id),
         )
 
     async def inject_hint(
@@ -362,8 +367,11 @@ class _StateSpaceSearchToolset(FunctionToolset[Any]):
         except SearchNotFoundError as exc:
             raise ModelRetry(str(exc)) from exc
         latest = updated.hints[-1]
+        nudged = self._get_registry().broadcast_hint(search_id, latest)
+        suffix = f'; nudged {nudged} active worker(s)' if nudged else ''
         return (
-            f'Injected hint `{latest.id}` into search `{search_id}` (revision {updated.revision}).'
+            f'Injected hint `{latest.id}` into search `{search_id}` '
+            f'(revision {updated.revision}{suffix}).'
         )
 
     async def stop_search(

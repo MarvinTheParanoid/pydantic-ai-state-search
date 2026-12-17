@@ -17,6 +17,7 @@ from typing import Any
 import anyio
 from pydantic import BaseModel, ConfigDict, Field
 from pydantic_ai.capabilities import AgentCapability
+from pydantic_ai.messages import ModelResponse
 from pydantic_ai.tools import RunContext
 
 from pydantic_ai_state_search.capability import StateSpaceSearch
@@ -147,7 +148,11 @@ class StateSpaceSearchPaxPlugin:
             snapshot = await self.store.get_snapshot(search_id)
         except SearchNotFoundError:
             return f'Search `{search_id}` not found.'
-        return self.projector.render_inspect_report(snapshot, include_dropped=True)
+        return self.projector.render_inspect_report(
+            snapshot,
+            include_dropped=True,
+            progress=self.registry.get_progress(search_id),
+        )
 
     async def handle_hint(self, arg: str, *, conversation_id: str | None = None) -> str:
         """Inject a user hint directly into the store for `/hint <text> [search_id]`."""
@@ -181,7 +186,12 @@ class StateSpaceSearchPaxPlugin:
             lambda _s: CommitPatch(new_hints=[HintInput(text=hint_text, author='user')]),
         )
         hint = updated.hints[-1]
-        return f'Added user hint `{hint.id}` to search `{search_id}` (revision {updated.revision}).'
+        nudged = self.registry.broadcast_hint(search_id, hint)
+        suffix = f'; nudged {nudged} active worker(s)' if nudged else ''
+        return (
+            f'Added user hint `{hint.id}` to search `{search_id}` '
+            f'(revision {updated.revision}{suffix}).'
+        )
 
     async def handle_search_stop(self, arg: str = '', *, conversation_id: str | None = None) -> str:
         """Cancel an active search cleanly for `/search-stop [search_id]`."""
@@ -342,6 +352,14 @@ else:
             conversation_id = self.host.conversation.conversation_id
             if ctx.conversation_id != conversation_id:
                 return None
+
+            async def _record_usage(phase: str, response: ModelResponse) -> None:
+                await self.host.conversation.record_usage(
+                    f'state_space_search:{phase}',
+                    (response,),
+                    conversation_id=conversation_id,
+                )
+
             return StateSpaceSearch(
                 store=self.controller.store,
                 registry=self.registry,
@@ -358,4 +376,5 @@ else:
                 conclude_timeout_s=self.settings.conclude_timeout_s,
                 worker_request_limit=self.settings.worker_request_limit,
                 skip_bootstrap=self.settings.skip_bootstrap,
+                on_worker_response=_record_usage,
             )

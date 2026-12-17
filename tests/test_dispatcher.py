@@ -276,3 +276,103 @@ async def test_registry_stop_marks_search_stopped() -> None:
         assert stopped_snap is not None
         assert stopped_snap.metadata.status == 'stopped'
         assert registry.list_active() == ()
+
+
+async def test_asap_hint_broadcast_steers_running_worker_and_tracks_progress() -> None:
+    store = InMemoryBlackboardStore()
+    await store.create_search(
+        's-steer',
+        goal='Find config bug',
+        initial_intents=[IntentInput(goal='Investigate config', priority=80)],
+    )
+
+    first_turn_started = asyncio.Event()
+    hint_injected = asyncio.Event()
+    saw_hint_in_worker = False
+    worker_turn = 0
+
+    from pydantic_ai.capabilities import AbstractCapability
+    from pydantic_ai.messages import ModelRequest
+    from pydantic_ai.toolsets import FunctionToolset
+
+    class _DummyToolCap(AbstractCapability[object]):
+        def get_toolset(self) -> FunctionToolset[object]:
+            ts: FunctionToolset[object] = FunctionToolset(id='dummy')
+
+            async def probe() -> str:
+                first_turn_started.set()
+                await hint_injected.wait()
+                return 'probe ok'
+
+            ts.add_function(probe)
+            return ts
+
+    async def explore_fn(msgs: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        nonlocal worker_turn, saw_hint_in_worker
+        worker_turn += 1
+        for msg in msgs:
+            if isinstance(msg, ModelRequest):
+                for part in msg.parts:
+                    if 'Check bar.py instead' in str(getattr(part, 'content', '')):
+                        saw_hint_in_worker = True
+        if worker_turn == 1:
+            return ModelResponse(parts=[ToolCallPart(tool_name='probe', args='{}')])
+        return _tool_response(
+            info,
+            ExploreResult(
+                facts=[FactInput(statement='Found in bar.py', evidence='bar.py:10')]
+            ).model_dump(),
+        )
+
+    def reason_fn(_msgs: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        return _tool_response(
+            info,
+            ReasonDecision(outcome='goal_reached', final_answer='Found in bar.py').model_dump(),
+        )
+
+    dispatcher = SearchDispatcher(
+        search_id='s-steer',
+        store=store,
+        worker_config=WorkerRuntimeConfig(
+            worker_model=FunctionModel(explore_fn),
+            reason_model=FunctionModel(reason_fn),
+            worker_capabilities=(_DummyToolCap(),),
+            worker_request_limit=10,
+        ),
+        dispatcher_config=DispatcherConfig(max_concurrency=1, skip_bootstrap=True),
+    )
+
+    registry = SearchRegistry()
+    async with registry.opened():
+        registry.launch(dispatcher=dispatcher, goal='Find config bug')
+        await asyncio.wait_for(first_turn_started.wait(), timeout=2.0)
+
+        # Verify live progress telemetry while worker is active
+        progress = registry.get_progress('s-steer')
+        assert progress is not None
+        assert len(progress.active_workers) == 1
+        worker_prog = progress.worker_for_intent('I1')
+        assert worker_prog is not None
+        assert 'req 1/10' in worker_prog.format_compact()
+
+        # Commit hint and broadcast with priority='asap' to running worker
+        updated = await commit_with_retry(
+            store,
+            's-steer',
+            lambda _s: CommitPatch(
+                new_hints=[HintInput(text='Check bar.py instead', author='user')]
+            ),
+        )
+        nudged = registry.broadcast_hint('s-steer', updated.hints[-1])
+        assert nudged == 1
+        hint_injected.set()
+
+        # Wait for search to complete
+        for _ in range(50):
+            snap = await store.get_snapshot('s-steer')
+            if snap.metadata.status == 'completed':
+                break
+            await asyncio.sleep(0.02)
+        assert snap.metadata.status == 'completed'
+        assert saw_hint_in_worker is True
+        assert progress.ended_at is not None
