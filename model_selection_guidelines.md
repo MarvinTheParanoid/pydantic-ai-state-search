@@ -23,14 +23,18 @@ State-space search uses more total tokens than a linear agent loop, with most of
 
 ## Example Configuration
 
+By default, omitting `reason_model`, `worker_model`, and `conclude_model` inherits the parent agent's model for every phase. When tuning for cost and speed:
+
 ```python
 StateSpaceSearch(
     # Keep Reason at or above your parent model (low token volume, high leverage)
     reason_model='anthropic:claude-opus-4-6',
     # Step down Explore workers for parallel throughput and lower cost
     worker_model='anthropic:claude-sonnet-4-6',
+    # Optional lightweight/local model for tool-free conclude extraction on timeout
+    conclude_model='ollama:gemma4:12b-it-qat',
     max_concurrency=3,
 )
 ```
 
-> **Future extension:** If you want per-intent routing (e.g., `Intent.difficulty = 'standard' | 'hard'`) or a dedicated `conclude_model` / `strong_worker_model` for Bootstrap and hard intents, `WorkerRuntimeConfig` and `SearchDispatcher` are structured so those can be added cleanly without changing the blackboard store or capability interface.
+> **Future extension:** Per-intent difficulty routing (e.g., `Intent.difficulty = 'standard' | 'hard'` with a dedicated `strong_worker_model`) can be layered cleanly onto `WorkerRuntimeConfig` and `SearchDispatcher` without changing the blackboard store or capability interface.

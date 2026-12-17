@@ -4,10 +4,7 @@
       "id": "state_space_search",
       "factory": "pydantic_ai_state_search.pax_plugin:StateSpaceSearchPlugin",
       "settings": {
-        "reason_model": "google-cloud:gemini-4-hydrogen",
-        "worker_model": "ollama:gemma4:12b-it-qat",
-        "conclude_model": "ollama:gemma4:12b-it-qat",
-        "max_concurrency": 2,
+        "max_concurrency": 3,
         "db_path": ".state-search.db"
       }
     }

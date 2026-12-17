@@ -6,8 +6,9 @@ It enables any Pydantic AI agent—interactive coding agents (such as Pax) or he
 
 ## Architecture
 
-* **Three-phase Cairn OODA loop:** `Bootstrap` (optional direct solve) -> `Reason` (pure tool-free DAG synthesis) -> parallel stateless `Explore` workers (Facts only, fresh context windows) with a tool-free `conclude` fallback on timeout or `UsageLimitExceeded`.
+* **Three-phase Cairn OODA loop:** `Bootstrap` (optional direct solve) → `Reason` (pure tool-free DAG synthesis) → parallel stateless `Explore` workers (Facts only, fresh context windows) with a tool-free `conclude` fallback on timeout or `UsageLimitExceeded`.
 * **Typed Fact–Intent–Hint DAG:** Persisted via `BlackboardStore` (`InMemoryBlackboardStore` or WAL-mode `SqliteBlackboardStore`) with optimistic concurrency control (`expected_revision`) and atomic sequential IDs (`F1`, `I1`, `H1`).
+* **Live telemetry & ASAP steering:** Tracks per-worker request counts, elapsed time, tokens, and USD cost; broadcasts new `Hint`s immediately into running `Explore` workers via `priority='asap'` (`<search_hint>`).
 * **Idiomatic Pydantic AI capability:** `StateSpaceSearch(AbstractCapability[Any])` mirrors `pydantic-ai-harness`'s `Timers` pattern—supporting both single-run mode (`registry=None`, keeps the run alive until completion milestones arrive via `<search_milestone>`) and multi-turn host mode (`registry=SearchRegistry()`).
 * **Zero Pax coupling in core:** Optional Pax TUI integration lives in `pydantic_ai_state_search.pax_plugin`.
 
@@ -25,7 +26,7 @@ uv add "pydantic-ai-state-search[pax]"
 
 ## Quickstart: Standalone `Agent`
 
-In single-run mode (`registry=None`), `agent.run()` stays alive while the background search runs and automatically wakes the parent agent with a `SearchMilestonePart` (`<search_milestone>`) when the search completes or stalls:
+By default, `StateSpaceSearch` inherits the parent agent's model for every phase (`reason_model`, `worker_model`, and `conclude_model` all default to `None`). In single-run mode (`registry=None`), `agent.run()` stays alive while the background search runs and wakes the parent agent with a `SearchMilestonePart` (`<search_milestone>`) when the search completes or stalls:
 
 ```python
 import asyncio
@@ -44,8 +45,10 @@ async def main() -> None:
             LocalWorkspace(Path('.')),
             StateSpaceSearch(
                 store=SqliteBlackboardStore('.state-search.db'),
-                reason_model='anthropic:claude-opus-4-6',
-                worker_model='anthropic:claude-sonnet-4-6',
+                # Optional per-role model overrides (see model_selection_guidelines.md):
+                # reason_model='anthropic:claude-opus-4-6',
+                # worker_model='anthropic:claude-sonnet-4-6',
+                # conclude_model='ollama:gemma4:12b-it-qat',
                 max_concurrency=3,
                 max_steps=20,
             ),
@@ -60,15 +63,19 @@ async def main() -> None:
 asyncio.run(main())
 ```
 
-## Testing with Pax
+See [model_selection_guidelines.md](model_selection_guidelines.md) for guidance on splitting models by role (`Reason` vs. `Explore` vs. `conclude`).
 
-`pydantic-ai-pax` is included as an optional extra (`[pax]`) and `StateSpaceSearchPlugin` is a native `pydantic_ai_pax.plugins.Plugin` subclass that registers:
+## Using with Pax
 
-* `StateSpaceSearch` capability (session-scoped `SearchRegistry`, waking the prompt when a search finishes)
-* `/graph [search_id]` — render the live Fact–Intent–Hint DAG
-* `/hint <text> [search_id]` — inject a user steering hint directly into the blackboard
+`StateSpaceSearchPlugin` is a native `pydantic_ai_pax.plugins.Plugin` subclass that registers:
+
+* `StateSpaceSearch` capability backed by a session-scoped `SearchRegistry` (wakes an idle Pax prompt on `<search_milestone>`)
+* `/graph [search_id]` — render the live Fact–Intent–Hint DAG with per-worker progress (`req`, elapsed time, tokens, cost)
+* `/hint <text> [search_id]` — inject a user steering hint into the blackboard and immediately nudge active workers
 * `/search-stop [search_id]` — cancel an active search cleanly
-* Live status-bar segment (`Search <id>: 7F / 2 active / 1 dropped`)
+* `/plugins configure state_space_search` — interactive settings menu (with pickers populated from your saved Pax `/model` list)
+* Live status-bar segment (`Search <id>: 4F / 2 active / 0 dropped · 42s · 31.2k tok · $0.23`)
+* Native `/cost` & `/usage` integration (records each worker phase as Pax auxiliary usage)
 
 To try it in Pax right from this repo:
 
@@ -76,23 +83,23 @@ To try it in Pax right from this repo:
 # 1. Sync with the optional [pax] extra
 uv sync --extra pax
 
-# 2. Launch Pax from this repo's environment (so the plugin module is importable)
+# 2. Launch Pax from this repo's environment (discovers .pax/settings.json)
 just pax
 ```
 
-Then inside Pax, register the plugin:
+On first launch, approve the project plugin once inside Pax:
+
+```text
+/plugins enable state_space_search
+```
+
+Or add it to any Pax session manually:
 
 ```text
 /plugins add state_space_search pydantic_ai_state_search.pax_plugin:StateSpaceSearchPlugin
 ```
 
-You can also pass settings JSON when adding it (or edit them later in `/plugins`):
-
-```text
-/plugins add state_space_search pydantic_ai_state_search.pax_plugin:StateSpaceSearchPlugin {"max_concurrency": 3, "db_path": ".state-search.db"}
-```
-
-Once enabled, ask Pax to investigate a hard multi-hypothesis problem, watch the status bar, and use `/graph`, `/hint`, or `/search-stop` at any time (even mid-turn).
+By default, all search phases inherit your active Pax model. Use `/plugins configure state_space_search` anytime to override models, `max_concurrency`, `max_steps`, timeouts, or `db_path`.
 
 ### Programmatic Multi-Turn Usage
 
@@ -126,7 +133,8 @@ async def run_session() -> None:
 This repo uses `uv`, `ruff`, `ty`, `pytest`, and [`just`](https://github.com/casey/just):
 
 ```bash
-just sync       # Install dependencies
+just sync       # Install dependencies (including [pax] extra)
+just pax        # Launch Pax from this repo's environment
 just fmt        # Format with ruff
 just lint       # Lint with ruff
 just typecheck  # Type check with ty
