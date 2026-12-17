@@ -10,6 +10,7 @@ Provides:
 from __future__ import annotations
 
 import asyncio
+import contextlib
 from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import dataclass, field
 from typing import Any
@@ -216,6 +217,7 @@ class StateSpaceSearchPaxPlugin:
 
 try:
     from pydantic_ai_pax.commands import Command
+    from pydantic_ai_pax.config.settings_store import SettingsStore
     from pydantic_ai_pax.plugins import (
         ConversationChanged,
         ConversationDeleted,
@@ -231,82 +233,117 @@ try:
 except ImportError:  # pragma: no cover - optional [pax] extra not installed
     pass
 else:
-    _SETTINGS_ROWS: tuple[FieldRow, ...] = (
-        FieldRow(
-            key='reason_model',
-            label='Reason model',
-            description=StateSpaceSearchSettings.model_fields['reason_model'].description or '',
-            default=shown(None),
-        ),
-        FieldRow(
-            key='worker_model',
-            label='Worker model (Bootstrap/Explore)',
-            description=StateSpaceSearchSettings.model_fields['worker_model'].description or '',
-            default=shown(None),
-        ),
-        FieldRow(
-            key='conclude_model',
-            label='Conclude fallback model',
-            description=StateSpaceSearchSettings.model_fields['conclude_model'].description or '',
-            default=shown(None),
-        ),
-        FieldRow(
-            key='max_concurrency',
-            label='Max concurrency',
-            description=StateSpaceSearchSettings.model_fields['max_concurrency'].description or '',
-            default='3',
-        ),
-        FieldRow(
-            key='max_steps',
-            label='Max steps',
-            description=StateSpaceSearchSettings.model_fields['max_steps'].description or '',
-            default='30',
-        ),
-        FieldRow(
-            key='max_intents_per_reason',
-            label='Max intents per Reason',
-            description=(
-                StateSpaceSearchSettings.model_fields['max_intents_per_reason'].description or ''
+
+    def _available_pax_models(host: PluginHost[Any]) -> tuple[str, ...]:
+        """Collect already-added Pax models (plus active/configured ones) for settings pickers."""
+        candidates: list[str] = []
+        with contextlib.suppress(Exception):
+            candidates.extend(SettingsStore().models())
+        with contextlib.suppress(Exception):
+            default_name = host.setting('model')
+            if isinstance(default_name, str) and default_name:
+                candidates.append(default_name)
+        with contextlib.suppress(Exception):
+            current = host.settings(StateSpaceSearchSettings)
+            for configured in (current.reason_model, current.worker_model, current.conclude_model):
+                if configured:
+                    candidates.append(configured)
+        return tuple(dict.fromkeys(candidates))
+
+    def _build_settings_rows(model_choices: tuple[str, ...] = ()) -> tuple[FieldRow, ...]:
+        return (
+            FieldRow(
+                key='reason_model',
+                label='Reason model',
+                description=StateSpaceSearchSettings.model_fields['reason_model'].description or '',
+                default=shown(None),
+                choices=model_choices,
+                allow_custom=True,
             ),
-            default='2',
-        ),
-        FieldRow(
-            key='explore_timeout_s',
-            label='Explore timeout (s)',
-            description=StateSpaceSearchSettings.model_fields['explore_timeout_s'].description
-            or '',
-            default='300.0',
-        ),
-        FieldRow(
-            key='conclude_timeout_s',
-            label='Conclude timeout (s)',
-            description=StateSpaceSearchSettings.model_fields['conclude_timeout_s'].description
-            or '',
-            default='60.0',
-        ),
-        FieldRow(
-            key='worker_request_limit',
-            label='Worker request limit',
-            description=(
-                StateSpaceSearchSettings.model_fields['worker_request_limit'].description or ''
+            FieldRow(
+                key='worker_model',
+                label='Worker model (Bootstrap/Explore)',
+                description=StateSpaceSearchSettings.model_fields['worker_model'].description or '',
+                default=shown(None),
+                choices=model_choices,
+                allow_custom=True,
             ),
-            default='25',
-        ),
-        FieldRow(
-            key='skip_bootstrap',
-            label='Skip Bootstrap',
-            description=StateSpaceSearchSettings.model_fields['skip_bootstrap'].description or '',
-            default='false',
-            choices=('false', 'true'),
-            allow_custom=False,
-        ),
-        FieldRow(
-            key='db_path',
-            label='SQLite DB path',
-            description=StateSpaceSearchSettings.model_fields['db_path'].description or '',
-            default=shown(None),
-        ),
-    )
+            FieldRow(
+                key='conclude_model',
+                label='Conclude fallback model',
+                description=(
+                    StateSpaceSearchSettings.model_fields['conclude_model'].description or ''
+                ),
+                default=shown(None),
+                choices=model_choices,
+                allow_custom=True,
+            ),
+            FieldRow(
+                key='max_concurrency',
+                label='Max concurrency',
+                description=(
+                    StateSpaceSearchSettings.model_fields['max_concurrency'].description or ''
+                ),
+                default='3',
+            ),
+            FieldRow(
+                key='max_steps',
+                label='Max steps',
+                description=StateSpaceSearchSettings.model_fields['max_steps'].description or '',
+                default='30',
+            ),
+            FieldRow(
+                key='max_intents_per_reason',
+                label='Max intents per Reason',
+                description=(
+                    StateSpaceSearchSettings.model_fields['max_intents_per_reason'].description
+                    or ''
+                ),
+                default='2',
+            ),
+            FieldRow(
+                key='explore_timeout_s',
+                label='Explore timeout (s)',
+                description=(
+                    StateSpaceSearchSettings.model_fields['explore_timeout_s'].description or ''
+                ),
+                default='300.0',
+            ),
+            FieldRow(
+                key='conclude_timeout_s',
+                label='Conclude timeout (s)',
+                description=(
+                    StateSpaceSearchSettings.model_fields['conclude_timeout_s'].description or ''
+                ),
+                default='60.0',
+            ),
+            FieldRow(
+                key='worker_request_limit',
+                label='Worker request limit',
+                description=(
+                    StateSpaceSearchSettings.model_fields['worker_request_limit'].description or ''
+                ),
+                default='25',
+            ),
+            FieldRow(
+                key='skip_bootstrap',
+                label='Skip Bootstrap',
+                description=(
+                    StateSpaceSearchSettings.model_fields['skip_bootstrap'].description or ''
+                ),
+                default='false',
+                choices=('false', 'true'),
+                allow_custom=False,
+            ),
+            FieldRow(
+                key='db_path',
+                label='SQLite DB path',
+                description=StateSpaceSearchSettings.model_fields['db_path'].description or '',
+                default=shown(None),
+            ),
+        )
+
+    _SETTINGS_ROWS: tuple[FieldRow, ...] = _build_settings_rows()
 
     class StateSpaceSearchPlugin(Plugin[StateSpaceSearchSettings, DepsT]):
         """Native Pax plugin providing `StateSpaceSearch`, `/graph`, `/hint`, and `/search-stop`."""
@@ -334,7 +371,7 @@ else:
                     self.host,
                     StateSpaceSearchSettings,
                     title='State Space Search settings',
-                    rows=_SETTINGS_ROWS,
+                    rows=lambda: _build_settings_rows(_available_pax_models(self.host)),
                 )
             )
 
