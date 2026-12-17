@@ -6,6 +6,7 @@ import asyncio
 import inspect
 from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import dataclass, field
+from decimal import Decimal
 from typing import Any
 
 from pydantic_ai import Agent
@@ -247,12 +248,16 @@ async def _run_with_conclude_fallback[OutputT: (BootstrapResult, ExploreResult)]
                             usage = run.usage
                             handle.progress.requests = usage.requests
                             handle.progress.total_tokens = usage.total_tokens
+                            if usage.cost is not None:
+                                handle.progress.cost = usage.cost
                 finally:
                     if handle is not None:
                         handle._enqueue = None
                         usage = run.usage
                         handle.progress.requests = usage.requests
                         handle.progress.total_tokens = usage.total_tokens
+                        if usage.cost is not None:
+                            handle.progress.cost = usage.cost
                 assert run.result is not None
                 return run.result.output
     except TimeoutError, UsageLimitExceeded:
@@ -292,6 +297,8 @@ async def _run_conclude_recovery[OutputT: (BootstrapResult, ExploreResult)](
             )
             if handle is not None:
                 handle.progress.total_tokens += result.usage.total_tokens
+                if result.usage.cost is not None:
+                    handle.progress.cost += result.usage.cost
             return result.output
     except TimeoutError, UsageLimitExceeded:
         return output_type()
@@ -334,7 +341,7 @@ async def run_reason(
     *,
     snapshot_markdown: str,
     config: WorkerRuntimeConfig,
-    on_tokens: Callable[[int], None] | None = None,
+    on_usage: Callable[[int, Decimal], None] | None = None,
 ) -> ReasonDecision:
     """Run Phase 2 pure tool-free Reason synthesizer over the blackboard DAG."""
     prompt = (
@@ -350,8 +357,8 @@ async def run_reason(
     )
     async with asyncio.timeout(config.conclude_timeout_s):
         result = await agent.run(prompt, usage_limits=UsageLimits(request_limit=5))
-        if on_tokens is not None:
-            on_tokens(result.usage.total_tokens)
+        if on_usage is not None:
+            on_usage(result.usage.total_tokens, result.usage.cost or Decimal(0))
         return result.output
 
 

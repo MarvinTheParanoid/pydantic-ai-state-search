@@ -9,6 +9,7 @@ import time
 from collections.abc import AsyncGenerator, Callable
 from contextlib import AbstractAsyncContextManager, AbstractContextManager, asynccontextmanager
 from dataclasses import dataclass
+from decimal import Decimal
 from typing import Any
 
 from pydantic_ai.capabilities import AbstractCapability
@@ -168,8 +169,9 @@ class SearchDispatcher:
                 nudged += 1
         return nudged
 
-    def _add_tokens(self, tokens: int) -> None:
+    def _add_usage(self, tokens: int, cost: Decimal) -> None:
         self.progress.completed_tokens += tokens
+        self.progress.completed_cost += cost
 
     def _emit_snapshot(self, snapshot: BlackboardSnapshot) -> None:
         if self._on_snapshot is not None:
@@ -248,7 +250,7 @@ class SearchDispatcher:
                     decision = await run_reason(
                         snapshot_markdown=reason_md,
                         config=self.worker_config,
-                        on_tokens=self._add_tokens,
+                        on_usage=self._add_usage,
                     )
                     snapshot = await self._apply_reason_decision(decision)
                     self._emit_snapshot(snapshot)
@@ -373,6 +375,7 @@ class SearchDispatcher:
             self._active_handles.pop(worker_id, None)
             self.progress.active_workers.pop(worker_id, None)
             self.progress.completed_tokens += handle.progress.total_tokens
+            self.progress.completed_cost += handle.progress.cost
 
         facts = [
             FactInput(
@@ -514,6 +517,7 @@ class SearchDispatcher:
             self._active_handles.pop(worker_id, None)
             self.progress.active_workers.pop(worker_id, None)
             self.progress.completed_tokens += handle.progress.total_tokens
+            self.progress.completed_cost += handle.progress.cost
 
     async def _finalize_explore_worker(
         self,

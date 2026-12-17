@@ -16,6 +16,7 @@ from pydantic_ai_state_search.models import (
     BlackboardSnapshot,
     Hint,
     SearchProgress,
+    format_cost,
     format_elapsed,
     format_tokens,
 )
@@ -312,6 +313,8 @@ class SearchRegistry:
                 seg += f' · {format_elapsed(progress.elapsed_seconds())}'
                 if progress.total_tokens > 0:
                     seg += f' · {format_tokens(progress.total_tokens)}'
+                if progress.total_cost > 0:
+                    seg += f' · {format_cost(progress.total_cost)}'
             segments.append(seg)
         return ' | '.join(segments)
 

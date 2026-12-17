@@ -5,6 +5,7 @@ from __future__ import annotations
 import time
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
+from decimal import Decimal
 from typing import Literal
 
 from pydantic import BaseModel, Field
@@ -165,6 +166,13 @@ def format_tokens(tokens: int) -> str:
     return f'{tokens / 1_000_000:.2f}M tok'
 
 
+def format_cost(cost: Decimal) -> str:
+    """Format a USD cost concisely (e.g. '$0.23', '$0.0042')."""
+    if cost < Decimal('0.01'):
+        return f'${cost:.4f}'
+    return f'${cost:.2f}'
+
+
 @dataclass
 class WorkerProgress:
     """Live in-memory telemetry for a currently running Bootstrap or Explore worker."""
@@ -175,6 +183,7 @@ class WorkerProgress:
     requests: int = 0
     request_limit: int = 25
     total_tokens: int = 0
+    cost: Decimal = field(default_factory=lambda: Decimal(0))
     started_at: float = field(default_factory=time.monotonic)
 
     def elapsed_seconds(self, now: float | None = None) -> float:
@@ -188,6 +197,8 @@ class WorkerProgress:
         ]
         if self.total_tokens > 0:
             parts.append(format_tokens(self.total_tokens))
+        if self.cost > 0:
+            parts.append(format_cost(self.cost))
         return ' · '.join(parts)
 
 
@@ -198,11 +209,16 @@ class SearchProgress:
     started_at: float = field(default_factory=time.monotonic)
     ended_at: float | None = None
     completed_tokens: int = 0
+    completed_cost: Decimal = field(default_factory=lambda: Decimal(0))
     active_workers: dict[str, WorkerProgress] = field(default_factory=dict)
 
     @property
     def total_tokens(self) -> int:
         return self.completed_tokens + sum(w.total_tokens for w in self.active_workers.values())
+
+    @property
+    def total_cost(self) -> Decimal:
+        return self.completed_cost + sum((w.cost for w in self.active_workers.values()), Decimal(0))
 
     def elapsed_seconds(self, now: float | None = None) -> float:
         end = (

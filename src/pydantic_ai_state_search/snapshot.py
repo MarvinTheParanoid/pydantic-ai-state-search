@@ -10,6 +10,7 @@ from pydantic_ai.workspaces import Workspace
 from pydantic_ai_state_search.models import (
     BlackboardSnapshot,
     SearchProgress,
+    format_cost,
     format_elapsed,
     format_tokens,
 )
@@ -31,6 +32,8 @@ def render_inline_snapshot(
         status_line += f', elapsed {format_elapsed(progress.elapsed_seconds())}'
         if progress.total_tokens > 0:
             status_line += f', {format_tokens(progress.total_tokens)}'
+        if progress.total_cost > 0:
+            status_line += f', {format_cost(progress.total_cost)}'
     status_line += ')'
 
     lines: list[str] = [
