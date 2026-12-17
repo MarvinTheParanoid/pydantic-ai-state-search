@@ -1,0 +1,44 @@
+[project]
+name = "pydantic-ai-state-search"
+version = "0.1.0"
+description = "Blackboard-coordinated state-space search capability for Pydantic AI agents"
+readme = "README.md"
+requires-python = ">=3.15"
+dependencies = [
+    "pydantic>=2.0",
+    "pydantic-ai-slim",
+    "pydantic-ai-harness",
+]
+
+[project.optional-dependencies]
+sqlite = ["aiosqlite"]
+pax = ["pydantic-ai-pax"]
+
+[dependency-groups]
+dev = [
+    "aiosqlite",
+    "pytest",
+    "pytest-asyncio",
+    "ruff",
+    "ty",
+]
+
+[build-system]
+requires = ["uv_build>=0.9.0,<0.14.0"]
+build-backend = "uv_build"
+
+[tool.ruff]
+line-length = 100
+target-version = "py315"
+extend-exclude = ["*.md"]
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "UP", "B", "SIM", "RUF"]
+
+[tool.ruff.format]
+quote-style = "single"
+
+[tool.pytest.ini_options]
+asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "function"
+testpaths = ["tests"]
