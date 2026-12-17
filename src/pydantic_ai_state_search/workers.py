@@ -9,6 +9,7 @@ from dataclasses import dataclass, field
 from decimal import Decimal
 from typing import Any
 
+from opentelemetry import trace
 from pydantic_ai import Agent
 from pydantic_ai.capabilities import AbstractCapability, Caching
 from pydantic_ai.exceptions import UsageLimitExceeded
@@ -35,6 +36,8 @@ from pydantic_ai_state_search.models import (
     WorkerProgress,
 )
 from pydantic_ai_state_search.parts import SearchHintPart
+
+_TRACER = trace.get_tracer('pydantic_ai_state_search')
 
 _BOOTSTRAP_INSTRUCTIONS = """\
 You are a focused investigative worker running the Bootstrap phase of a state-space search.
@@ -260,7 +263,8 @@ async def _run_with_conclude_fallback[OutputT: (BootstrapResult, ExploreResult)]
                             handle.progress.cost = usage.cost
                 assert run.result is not None
                 return run.result.output
-    except TimeoutError, UsageLimitExceeded:
+    except (TimeoutError, UsageLimitExceeded) as exc:
+        trigger = 'timeout' if isinstance(exc, TimeoutError) else 'usage_limit'
         return await _run_conclude_recovery(
             model=conclude_model if conclude_model is not None else model,
             output_type=output_type,
@@ -268,6 +272,7 @@ async def _run_with_conclude_fallback[OutputT: (BootstrapResult, ExploreResult)]
             conclude_capabilities=conclude_capabilities,
             conclude_timeout_s=conclude_timeout_s,
             handle=handle,
+            trigger=trigger,
         )
 
 
@@ -279,6 +284,7 @@ async def _run_conclude_recovery[OutputT: (BootstrapResult, ExploreResult)](
     conclude_capabilities: Sequence[AbstractCapability[Any]],
     conclude_timeout_s: float,
     handle: WorkerHandle | None = None,
+    trigger: str = 'timeout',
 ) -> OutputT:
     sanitized = sanitize_message_history(captured_messages)
     recovery_agent: Agent[None, OutputT] = Agent(
@@ -288,20 +294,29 @@ async def _run_conclude_recovery[OutputT: (BootstrapResult, ExploreResult)](
         toolsets=[],
         capabilities=list(conclude_capabilities),
     )
-    try:
-        async with asyncio.timeout(conclude_timeout_s):
-            result = await recovery_agent.run(
-                _CONCLUDE_PROMPT,
-                message_history=sanitized or None,
-                usage_limits=UsageLimits(request_limit=3),
-            )
-            if handle is not None:
-                handle.progress.total_tokens += result.usage.total_tokens
-                if result.usage.cost is not None:
-                    handle.progress.cost += result.usage.cost
-            return result.output
-    except TimeoutError, UsageLimitExceeded:
-        return output_type()
+    attrs: dict[str, Any] = {'trigger': trigger}
+    if handle is not None:
+        attrs['worker_id'] = handle.progress.worker_id
+        attrs['phase'] = handle.progress.phase
+        if handle.progress.intent_id is not None:
+            attrs['intent_id'] = handle.progress.intent_id
+    with _TRACER.start_as_current_span('state_space_search.conclude', attributes=attrs) as span:
+        try:
+            async with asyncio.timeout(conclude_timeout_s):
+                result = await recovery_agent.run(
+                    _CONCLUDE_PROMPT,
+                    message_history=sanitized or None,
+                    usage_limits=UsageLimits(request_limit=3),
+                )
+                if handle is not None:
+                    handle.progress.total_tokens += result.usage.total_tokens
+                    if result.usage.cost is not None:
+                        handle.progress.cost += result.usage.cost
+                span.set_attribute('recovered_facts', len(result.output.facts))
+                return result.output
+        except TimeoutError, UsageLimitExceeded:
+            span.set_attribute('recovered_facts', 0)
+            return output_type()
 
 
 async def run_bootstrap(

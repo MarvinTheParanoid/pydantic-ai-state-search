@@ -12,6 +12,7 @@ from dataclasses import dataclass
 from decimal import Decimal
 from typing import Any
 
+from opentelemetry import trace
 from pydantic_ai.capabilities import AbstractCapability
 from pydantic_ai.messages import ModelSource
 from pydantic_ai.workspaces import Workspace
@@ -38,6 +39,8 @@ from pydantic_ai_state_search.workers import (
     run_explore,
     run_reason,
 )
+
+_TRACER = trace.get_tracer('pydantic_ai_state_search')
 
 WorkspaceFactory = Callable[[str], Any]
 MilestoneCallback = Callable[[SearchMilestonePart], None]
@@ -202,6 +205,25 @@ class SearchDispatcher:
 
     async def run(self) -> BlackboardSnapshot:
         """Execute the search loop until completion, stall, failure, or cancellation."""
+        with _TRACER.start_as_current_span(
+            f'state_space_search {self.search_id}',
+            attributes={
+                'search_id': self.search_id,
+                'max_concurrency': self.config.max_concurrency,
+                'max_steps': self.config.max_steps,
+                'skip_bootstrap': self.config.skip_bootstrap,
+            },
+        ) as root_span:
+            snapshot = await self._run_loop(root_span)
+            root_span.set_attribute('status', snapshot.metadata.status)
+            root_span.set_attribute('step_count', snapshot.metadata.step_count)
+            root_span.set_attribute('facts_count', len(snapshot.facts))
+            root_span.set_attribute('intents_count', len(snapshot.intents))
+            root_span.set_attribute('total_tokens', self.progress.total_tokens)
+            root_span.set_attribute('total_cost_usd', float(self.progress.total_cost))
+            return snapshot
+
+    async def _run_loop(self, root_span: trace.Span) -> BlackboardSnapshot:
         active_tasks: dict[asyncio.Task[ExploreResult], Intent] = {}
         last_reason_revision = 0
         consecutive_empty_rounds = 0
@@ -209,6 +231,7 @@ class SearchDispatcher:
 
         try:
             snapshot = await self.store.get_snapshot(self.search_id)
+            root_span.set_attribute('goal', snapshot.metadata.goal)
             self._emit_snapshot(snapshot)
 
             # Phase 1: Optional Bootstrap
@@ -247,11 +270,22 @@ class SearchDispatcher:
                     )
                 ):
                     reason_md = self.projector.render_for_reason(snapshot)
-                    decision = await run_reason(
-                        snapshot_markdown=reason_md,
-                        config=self.worker_config,
-                        on_usage=self._add_usage,
-                    )
+                    with _TRACER.start_as_current_span(
+                        f'state_space_search.reason (step {snapshot.metadata.step_count + 1})',
+                        attributes={
+                            'search_id': self.search_id,
+                            'step': snapshot.metadata.step_count + 1,
+                            'facts_count': len(snapshot.facts),
+                        },
+                    ) as reason_span:
+                        decision = await run_reason(
+                            snapshot_markdown=reason_md,
+                            config=self.worker_config,
+                            on_usage=self._add_usage,
+                        )
+                        reason_span.set_attribute('outcome', decision.outcome)
+                        reason_span.set_attribute('new_intents', len(decision.new_intents))
+                        reason_span.set_attribute('dropped_intents', len(decision.drop_intents))
                     snapshot = await self._apply_reason_decision(decision)
                     self._emit_snapshot(snapshot)
                     last_reason_revision = snapshot.revision
@@ -360,22 +394,30 @@ class SearchDispatcher:
         )
         self._active_handles[worker_id] = handle
         self.progress.active_workers[worker_id] = handle.progress
-        try:
-            async with _enter_worker_workspace(self.workspace_factory, worker_id) as extra_caps:
-                result = await run_bootstrap(
-                    goal=snapshot.metadata.goal,
-                    constraints=snapshot.metadata.constraints,
-                    snapshot_markdown=snapshot_md,
-                    config=self.worker_config,
-                    workspace=self._shared_workspace_backend(),
-                    extra_capabilities=extra_caps,
-                    handle=handle,
-                )
-        finally:
-            self._active_handles.pop(worker_id, None)
-            self.progress.active_workers.pop(worker_id, None)
-            self.progress.completed_tokens += handle.progress.total_tokens
-            self.progress.completed_cost += handle.progress.cost
+        with _TRACER.start_as_current_span(
+            'state_space_search.bootstrap',
+            attributes={'search_id': self.search_id, 'worker_id': worker_id},
+        ) as span:
+            try:
+                async with _enter_worker_workspace(self.workspace_factory, worker_id) as extra_caps:
+                    result = await run_bootstrap(
+                        goal=snapshot.metadata.goal,
+                        constraints=snapshot.metadata.constraints,
+                        snapshot_markdown=snapshot_md,
+                        config=self.worker_config,
+                        workspace=self._shared_workspace_backend(),
+                        extra_capabilities=extra_caps,
+                        handle=handle,
+                    )
+                span.set_attribute('solved', result.solved)
+                span.set_attribute('facts_added', len(result.facts))
+                span.set_attribute('requests', handle.progress.requests)
+                span.set_attribute('total_tokens', handle.progress.total_tokens)
+            finally:
+                self._active_handles.pop(worker_id, None)
+                self.progress.active_workers.pop(worker_id, None)
+                self.progress.completed_tokens += handle.progress.total_tokens
+                self.progress.completed_cost += handle.progress.cost
 
         facts = [
             FactInput(
@@ -503,21 +545,35 @@ class SearchDispatcher:
         )
         self._active_handles[worker_id] = handle
         self.progress.active_workers[worker_id] = handle.progress
-        try:
-            async with _enter_worker_workspace(self.workspace_factory, worker_id) as extra_caps:
-                return await run_explore(
-                    intent=intent,
-                    snapshot_markdown=snapshot_md,
-                    config=self.worker_config,
-                    workspace=self._shared_workspace_backend(),
-                    extra_capabilities=extra_caps,
-                    handle=handle,
-                )
-        finally:
-            self._active_handles.pop(worker_id, None)
-            self.progress.active_workers.pop(worker_id, None)
-            self.progress.completed_tokens += handle.progress.total_tokens
-            self.progress.completed_cost += handle.progress.cost
+        with _TRACER.start_as_current_span(
+            f'state_space_search.explore {intent.id}',
+            attributes={
+                'search_id': self.search_id,
+                'intent_id': intent.id,
+                'intent_goal': intent.goal,
+                'priority': intent.priority,
+                'worker_id': worker_id,
+            },
+        ) as span:
+            try:
+                async with _enter_worker_workspace(self.workspace_factory, worker_id) as extra_caps:
+                    result = await run_explore(
+                        intent=intent,
+                        snapshot_markdown=snapshot_md,
+                        config=self.worker_config,
+                        workspace=self._shared_workspace_backend(),
+                        extra_capabilities=extra_caps,
+                        handle=handle,
+                    )
+                span.set_attribute('facts_added', len(result.facts))
+                span.set_attribute('requests', handle.progress.requests)
+                span.set_attribute('total_tokens', handle.progress.total_tokens)
+                return result
+            finally:
+                self._active_handles.pop(worker_id, None)
+                self.progress.active_workers.pop(worker_id, None)
+                self.progress.completed_tokens += handle.progress.total_tokens
+                self.progress.completed_cost += handle.progress.cost
 
     async def _finalize_explore_worker(
         self,
